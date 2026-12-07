@@ -3,14 +3,6 @@ name: PR Checks
 on:
   pull_request:
     types: [opened, synchronize, reopened]
-    paths:
-      - '**/*.go'
-      - 'go.mod'
-      - 'go.sum'
-      - 'Makefile'
-      - 'Dockerfile'
-      - '.github/workflows/**'
-      - '.devcontainer/**'
 
 # Cancel in-progress runs when a new commit is pushed
 concurrency:
@@ -23,9 +15,31 @@ permissions:
   security-events: write  # For uploading SARIF results
 
 jobs:
+  # Filter here, not under `on:`, so the required "All Checks Passed" check always reports
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: Check for code changes
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[] | .filename, .previous_filename // empty')
+          if grep -qE '\.go$|^(go\.mod|go\.sum|Makefile|Dockerfile)$|^\.(github/workflows|devcontainer)/' <<<"$files"; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
   # Test with coverage - typically the longest job
   test:
     name: Tests & Coverage
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -61,6 +75,8 @@ jobs:
   # Linting - fast, runs in parallel
   lint:
     name: Lint
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -81,6 +97,8 @@ jobs:
   # Build validation - fast, runs in parallel
   build:
     name: Build
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -105,6 +123,8 @@ jobs:
   # Security scan with gosec - runs in parallel
   security-gosec:
     name: Security (Gosec)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -132,6 +152,8 @@ jobs:
   # Security scan with Trivy - runs in parallel
   security-trivy:
     name: Security (Trivy)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -155,11 +177,19 @@ jobs:
   all-checks:
     name: All Checks Passed
     runs-on: ubuntu-latest
-    needs: [test, lint, build, security-gosec, security-trivy]
+    needs: [changes, test, lint, build, security-gosec, security-trivy]
     if: always()
     steps:
       - name: Check all jobs
         run: |
+          if [[ "${{ needs.changes.result }}" != "success" ]]; then
+            echo "Change detection failed"
+            exit 1
+          fi
+          if [[ "${{ needs.changes.outputs.code }}" == "false" ]]; then
+            echo "No code changes, skipping checks"
+            exit 0
+          fi
           if [[ "${{ needs.test.result }}" != "success" ]]; then
             echo "Tests failed"
             exit 1
